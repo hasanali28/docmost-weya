@@ -1,0 +1,9 @@
+# Environment files with secrets
+.env.gcp
+secrets.yaml
+
+# GCP credentials (already in root .gitignore, but adding here for safety)
+*.json
+*credentials*.json
+
+
