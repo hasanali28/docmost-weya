@@ -11,7 +11,10 @@ import { TiptapTransformer } from '@hocuspocus/transformer';
 import { getPageId, jsonToText, tiptapExtensions } from '../collaboration.util';
 import { PageRepo } from '@docmost/db/repos/page/page.repo';
 import { InjectKysely } from 'nestjs-kysely';
-import { KyselyDB } from '@docmost/db/types/kysely.types';
+import {
+  KyselyDB,
+  KyselyTransaction,
+} from '@docmost/db/types/kysely.types';
 import { executeTx } from '@docmost/db/utils';
 import { InjectQueue } from '@nestjs/bullmq';
 import { QueueJob, QueueName } from '../../integrations/queue/constants';
@@ -31,7 +34,10 @@ import {
   HISTORY_FAST_INTERVAL,
   HISTORY_FAST_THRESHOLD,
   HISTORY_INTERVAL,
+  SHRINK_GUARD_MIN_CHARS,
+  SHRINK_GUARD_RATIO,
 } from '../constants';
+import { PageHistoryRepo } from '@docmost/db/repos/page/page-history.repo';
 import { TransclusionService } from '../../core/page/transclusion/transclusion.service';
 
 @Injectable()
@@ -41,6 +47,7 @@ export class PersistenceExtension implements Extension {
 
   constructor(
     private readonly pageRepo: PageRepo,
+    private readonly pageHistoryRepo: PageHistoryRepo,
     @InjectKysely() private readonly db: KyselyDB,
     @InjectQueue(QueueName.AI_QUEUE) private aiQueue: Queue,
     @InjectQueue(QueueName.HISTORY_QUEUE) private historyQueue: Queue,
@@ -119,6 +126,7 @@ export class PersistenceExtension implements Extension {
         page = await this.pageRepo.findById(pageId, {
           withLock: true,
           includeContent: true,
+          includeTextContent: true,
           trx,
         });
 
@@ -131,6 +139,8 @@ export class PersistenceExtension implements Extension {
           page = null;
           return;
         }
+
+        await this.snapshotIfLargeShrink(page, textContent, lastContext, trx);
 
         let contributorIds = undefined;
         try {
@@ -241,6 +251,45 @@ export class PersistenceExtension implements Extension {
     const userIds = [...contributorSet];
     this.contributors.delete(documentName);
     return userIds;
+  }
+
+  /**
+   * Guard against pages being silently wiped by a client. When a save drops a
+   * substantial page to a fraction of its text, store the previous version in
+   * page history first so it can be restored, and log who did it.
+   */
+  private async snapshotIfLargeShrink(
+    page: Page,
+    newTextContent: string | null,
+    lastContext: onStoreDocumentPayload['lastContext'],
+    trx: KyselyTransaction,
+  ): Promise<void> {
+    const oldLength = page.textContent?.length ?? 0;
+    const newLength = newTextContent?.length ?? 0;
+
+    if (
+      oldLength < SHRINK_GUARD_MIN_CHARS ||
+      newLength >= oldLength * SHRINK_GUARD_RATIO
+    ) {
+      return;
+    }
+
+    this.logger.warn(
+      `Large content shrink on page ${page.id} ("${page.title}"): ` +
+        `${oldLength} -> ${newLength} chars by user ${lastContext?.user?.id} ` +
+        `(${lastContext?.user?.email ?? lastContext?.user?.name ?? 'unknown'})`,
+    );
+
+    // Runs inside the save transaction: if the snapshot fails, the save is
+    // rolled back too, so the previous content is never lost.
+    const lastHistory = await this.pageHistoryRepo.findPageLastHistory(
+      page.id,
+      { includeContent: true, trx },
+    );
+    if (lastHistory && isDeepStrictEqual(lastHistory.content, page.content)) {
+      return;
+    }
+    await this.pageHistoryRepo.saveHistory(page, { trx });
   }
 
   private async enqueuePageHistory(page: Page): Promise<void> {
