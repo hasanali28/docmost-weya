@@ -67,6 +67,7 @@ describe('PersistenceExtension.onStoreDocument', () => {
         notifyInvalidated: jest.fn().mockResolvedValue(undefined),
       } as any,
       { getPageHistoryInterval: () => 5 * 60_000 } as any,
+      {} as any, // pageHistoryRepo (shrink guard; not exercised here)
     );
   });
 
@@ -174,6 +175,7 @@ function setup() {
       notifyInvalidated: jest.fn(),
     } as any,
     { getPageHistoryInterval: () => 300_000 } as any,
+    {} as any, // pageHistoryRepo (shrink guard; not exercised here)
   );
   return { extension, page, repo, queue, history, transclusion };
 }

@@ -1,8 +1,10 @@
 {
   "mcpServers": {
     "docmost": {
-      "command": "/Users/hasanali/.nvm/versions/node/v22.9.0/lib/node_modules/@wisflux/docmost-local-mcp/bin/docmost-local-mcp",
+      "command": "npx",
       "args": [
+        "-y",
+        "@wisflux/docmost-local-mcp@0.9.2",
         "--base-url=https://grail.weya.live"
       ]
     }

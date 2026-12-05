@@ -5,7 +5,6 @@ metadata:
   namespace: grail
   labels:
     app: docmost
-    version: latest
 spec:
   replicas: 1
   selector:
@@ -24,7 +23,9 @@ spec:
       serviceAccountName: docmost-app
       containers:
         - name: docmost
-          image: gcr.io/avid-airway-434415-n6/docmost-weya:latest
+          # Pin to the git short SHA of the build that is live. `latest` is an
+          # old July image without the page-wipe guard; never deploy it.
+          image: gcr.io/avid-airway-434415-n6/docmost-weya:f5c493b8
           imagePullPolicy: Always
           ports:
             - name: http
