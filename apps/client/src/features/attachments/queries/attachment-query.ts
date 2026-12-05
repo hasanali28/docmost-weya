@@ -3,8 +3,15 @@ import {
   keepPreviousData,
   useInfiniteQuery,
   UseInfiniteQueryResult,
+  useMutation,
+  useQueryClient,
 } from "@tanstack/react-query";
-import { getPageAttachments } from "@/features/attachments/services/attachment-service.ts";
+import { notifications } from "@mantine/notifications";
+import { useTranslation } from "react-i18next";
+import {
+  deleteAttachment,
+  getPageAttachments,
+} from "@/features/attachments/services/attachment-service.ts";
 import { IPageAttachment } from "@/features/attachments/types/attachment.types.ts";
 import { IPagination } from "@/lib/types.ts";
 
@@ -21,5 +28,29 @@ export function usePageAttachmentsQuery(
     placeholderData: keepPreviousData,
     initialPageParam: undefined,
     getNextPageParam: (lastPage) => lastPage.meta?.nextCursor ?? undefined,
+  });
+}
+
+export function useDeleteAttachmentMutation(pageId: string) {
+  const queryClient = useQueryClient();
+  const { t } = useTranslation();
+
+  return useMutation<void, Error, string>({
+    mutationFn: (attachmentId) => deleteAttachment(attachmentId),
+    onSuccess: async () => {
+      const queryKey = ["page-attachments", pageId];
+      // A search already loading its first page can still return the deleted revision.
+      await queryClient.cancelQueries({ queryKey });
+      queryClient.removeQueries({ queryKey, type: "inactive" });
+      await queryClient.invalidateQueries({ queryKey });
+      notifications.show({ message: t("Attachment deleted") });
+    },
+    onError: (error) => {
+      const errorMessage = error["response"]?.data?.message;
+      notifications.show({
+        message: errorMessage || t("Failed to delete attachment"),
+        color: "red",
+      });
+    },
   });
 }

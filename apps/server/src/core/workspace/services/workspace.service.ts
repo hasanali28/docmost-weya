@@ -29,8 +29,16 @@ import { EnvironmentService } from '../../../integrations/environment/environmen
 import { DomainService } from '../../../integrations/environment/domain.service';
 import { jsonArrayFrom } from 'kysely/helpers/postgres';
 import { addDays } from 'date-fns';
-import { DISALLOWED_HOSTNAMES, WorkspaceStatus } from '../workspace.constants';
-import { isAdminActingOnOwner } from '../workspace.util';
+import {
+  DEFAULT_LOCALE,
+  DISALLOWED_HOSTNAMES,
+  WorkspaceStatus,
+  WorkspaceUserListStatus,
+} from '../workspace.constants';
+import {
+  getWorkspaceDefaultLocale,
+  isAdminActingOnOwner,
+} from '../workspace.util';
 import { v4 } from 'uuid';
 import { InjectQueue } from '@nestjs/bullmq';
 import { QueueJob, QueueName } from '../../../integrations/queue/constants';
@@ -50,6 +58,10 @@ import {
   AUDIT_SERVICE,
   IAuditService,
 } from '../../../integrations/audit/audit.service';
+import { IntegrationConnectionRepo } from '../../integration/repos/integration-connection.repo';
+import { WsService } from '../../../ws/ws.service';
+import { CollabAccessService } from '../../../collaboration/services/collab-access.service';
+import { WorkspaceSeatService } from './workspace-seat.service';
 
 @Injectable()
 export class WorkspaceService {
@@ -75,6 +87,10 @@ export class WorkspaceService {
     @InjectQueue(QueueName.AI_QUEUE) private aiQueue: Queue,
     @Inject(AUDIT_SERVICE) private readonly auditService: IAuditService,
     private userSessionRepo: UserSessionRepo,
+    private integrationConnectionRepo: IntegrationConnectionRepo,
+    private wsService: WsService,
+    private readonly collabAccessService: CollabAccessService,
+    private readonly workspaceSeatService: WorkspaceSeatService,
   ) {}
 
   async findById(workspaceId: string) {
@@ -93,7 +109,16 @@ export class WorkspaceService {
   async getWorkspacePublicData(workspaceId: string) {
     const workspace = await this.db
       .selectFrom('workspaces')
-      .select(['id', 'name', 'logo', 'hostname', 'enforceSso', 'licenseKey', 'plan'])
+      .select([
+        'id',
+        'name',
+        'logo',
+        'hostname',
+        'enforceSso',
+        'licenseKey',
+        'plan',
+        'settings',
+      ])
       .select((eb) =>
         jsonArrayFrom(
           eb
@@ -114,9 +139,12 @@ export class WorkspaceService {
       throw new NotFoundException('Workspace not found');
     }
 
-    const { licenseKey, plan, ...rest } = workspace;
+    const { licenseKey, plan, settings, ...rest } = workspace;
 
-    return rest;
+    return {
+      ...rest,
+      defaultLocale: getWorkspaceDefaultLocale(workspace) ?? DEFAULT_LOCALE,
+    };
   }
 
   async create(
@@ -147,7 +175,7 @@ export class WorkspaceService {
           status = WorkspaceStatus.Active;
           plan = 'standard';
           billingEmail = user.email;
-          settings = { ai: { generative: true, chat: true } };
+          settings = { ai: { generative: true, chat: true, search: true } };
         }
 
         // create workspace
@@ -251,6 +279,13 @@ export class WorkspaceService {
           { userId: user.id },
           { delay: 30 * 60 * 1000 }, // 30m
         );
+
+        // Saves the embedding fingerprint once the signup transaction has committed
+        await this.aiQueue.add(
+          QueueJob.WORKSPACE_CREATE_EMBEDDINGS,
+          { workspaceId: createdWorkspace.id },
+          { delay: 60 * 1000 },
+        );
       } catch (err) {
         this.logger.error(err);
       }
@@ -309,11 +344,19 @@ export class WorkspaceService {
 
     if (updateWorkspaceDto.emailDomains) {
       const regex =
-        /(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9][a-z0-9-]{0,61}[a-z0-9]/;
-      const emailDomains = updateWorkspaceDto.emailDomains || [];
-      updateWorkspaceDto.emailDomains = emailDomains
-        .map((domain) => regex.exec(domain)?.[0])
-        .filter(Boolean);
+        /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$/;
+      const emailDomains = updateWorkspaceDto.emailDomains.map((domain) =>
+        domain.trim().toLowerCase().replace(/^@/, ''),
+      );
+      const invalidDomains = emailDomains.filter(
+        (domain) => !regex.test(domain),
+      );
+      if (invalidDomains.length > 0) {
+        throw new BadRequestException(
+          `Invalid email domains: ${invalidDomains.join(', ')}`,
+        );
+      }
+      updateWorkspaceDto.emailDomains = [...new Set(emailDomains)];
     }
 
     if (updateWorkspaceDto.hostname) {
@@ -331,6 +374,7 @@ export class WorkspaceService {
 
     if (
       typeof updateWorkspaceDto.disablePublicSharing !== 'undefined' ||
+      typeof updateWorkspaceDto.disableExport === 'boolean' ||
       typeof updateWorkspaceDto.trashRetentionDays !== 'undefined' ||
       typeof updateWorkspaceDto.mcpEnabled !== 'undefined' ||
       typeof updateWorkspaceDto.restrictApiToAdmins !== 'undefined' ||
@@ -407,8 +451,18 @@ export class WorkspaceService {
       }
 
       if (
+        updateWorkspaceDto.disableExport === true &&
+        !this.licenseCheckService.hasFeature(
+          ws.licenseKey,
+          Feature.EXPORT_CONTROLS,
+          ws.plan,
+        )
+      ) {
+        throw new ForbiddenException('This feature requires a valid license');
+      }
+
+      if (
         typeof updateWorkspaceDto.disablePublicSharing !== 'undefined' ||
-        typeof updateWorkspaceDto.trashRetentionDays !== 'undefined' ||
         typeof updateWorkspaceDto.restrictApiToAdmins !== 'undefined' ||
         typeof updateWorkspaceDto.allowMemberTemplates !== 'undefined'
       ) {
@@ -416,6 +470,18 @@ export class WorkspaceService {
           throw new ForbiddenException(
             'This feature requires a valid license',
           );
+        }
+      }
+
+      if (typeof updateWorkspaceDto.trashRetentionDays !== 'undefined') {
+        if (
+          !this.licenseCheckService.hasFeature(
+            ws.licenseKey,
+            Feature.RETENTION,
+            ws.plan,
+          )
+        ) {
+          throw new ForbiddenException('This feature requires a valid license');
         }
       }
 
@@ -504,6 +570,20 @@ export class WorkspaceService {
         if (updateWorkspaceDto.disablePublicSharing) {
           await this.shareRepo.deleteByWorkspaceId(workspaceId, trx);
         }
+      }
+
+      if (typeof updateWorkspaceDto.disableExport === 'boolean') {
+        const prev = settingsBefore?.export?.disabled ?? false;
+        if (prev !== updateWorkspaceDto.disableExport) {
+          before.disableExport = prev;
+          after.disableExport = updateWorkspaceDto.disableExport;
+        }
+        await this.workspaceRepo.updateExportSettings(
+          workspaceId,
+          'disabled',
+          updateWorkspaceDto.disableExport,
+          trx,
+        );
       }
 
       if (
@@ -659,10 +739,24 @@ export class WorkspaceService {
         );
       }
 
+      if (typeof updateWorkspaceDto.defaultLocale !== 'undefined') {
+        const prev = getWorkspaceDefaultLocale(workspaceBefore) ?? DEFAULT_LOCALE;
+        if (prev !== updateWorkspaceDto.defaultLocale) {
+          before.defaultLocale = prev;
+          after.defaultLocale = updateWorkspaceDto.defaultLocale;
+        }
+        await this.workspaceRepo.updateDefaultLocale(
+          workspaceId,
+          updateWorkspaceDto.defaultLocale,
+          trx,
+        );
+      }
+
       delete updateWorkspaceDto.restrictApiToAdmins;
       delete updateWorkspaceDto.aiSearch;
       delete updateWorkspaceDto.generativeAi;
       delete updateWorkspaceDto.disablePublicSharing;
+      delete updateWorkspaceDto.disableExport;
       delete updateWorkspaceDto.allowPublicSpaces;
       delete updateWorkspaceDto.publicSpacesDirectory;
       delete updateWorkspaceDto.mcpEnabled;
@@ -670,6 +764,7 @@ export class WorkspaceService {
       delete updateWorkspaceDto.aiChat;
       delete updateWorkspaceDto.allowPersonalSpaces;
       delete updateWorkspaceDto.defaultPageEditMode;
+      delete updateWorkspaceDto.defaultLocale;
       delete updateWorkspaceDto.aiChatReadOnly;
       delete updateWorkspaceDto.aiChatWorkspaceKnowledgeOnly;
       delete updateWorkspaceDto.enforceMcpOauth;
@@ -738,8 +833,9 @@ export class WorkspaceService {
   async getWorkspaceUsers(
     workspaceId: string,
     pagination: PaginationOptions,
+    opts?: { status?: WorkspaceUserListStatus; adminView?: boolean },
   ): Promise<CursorPaginationResult<User>> {
-    return this.userRepo.getUsersPaginated(workspaceId, pagination);
+    return this.userRepo.getUsersPaginated(workspaceId, pagination, opts);
   }
 
   async updateWorkspaceUserRole(
@@ -904,9 +1000,13 @@ export class WorkspaceService {
         trx,
       );
       await this.userSessionRepo.revokeByUserId(userId, workspaceId, trx);
+      await this.integrationConnectionRepo.deleteUserConnections(userId, trx);
 
       return user;
     });
+
+    this.wsService.disconnectUser(userId);
+    await this.collabAccessService.recheckAccess({ userIds: [userId] });
 
     this.auditService.log({
       event: AuditEvent.USER_DEACTIVATED,
@@ -920,6 +1020,8 @@ export class WorkspaceService {
         },
       },
     });
+
+    await this.workspaceSeatService.refreshSeatUsage(workspaceId);
   }
 
   async activateUser(
@@ -942,6 +1044,8 @@ export class WorkspaceService {
         'You cannot activate a user with owner role',
       );
     }
+
+    await this.workspaceSeatService.assertSeatsAvailable(workspaceId);
 
     await this.userRepo.updateUser(
       { deactivatedAt: null },
@@ -1001,6 +1105,7 @@ export class WorkspaceService {
           name: 'Deleted user',
           email: v4() + '@deleted.docmost.com',
           avatarUrl: null,
+          timezone: null,
           settings: null,
           deletedAt: new Date(),
         },
@@ -1028,9 +1133,13 @@ export class WorkspaceService {
       });
 
       await this.userSessionRepo.revokeByUserId(userId, workspaceId, trx);
+      await this.integrationConnectionRepo.deleteUserConnections(userId, trx);
 
       return user;
     });
+
+    this.wsService.disconnectUser(userId);
+    await this.collabAccessService.recheckAccess({ userIds: [userId] });
 
     this.auditService.log({
       event: AuditEvent.USER_DELETED,
@@ -1050,6 +1159,8 @@ export class WorkspaceService {
     } catch (err) {
       // empty
     }
+
+    await this.workspaceSeatService.refreshSeatUsage(workspaceId);
   }
 
   private async validateLastWorkspaceOwner(
