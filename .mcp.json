@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "docmost": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@wisflux/docmost-local-mcp@0.9.2",
+        "--base-url=https://grail.weya.live"
+      ]
+    }
+  }
+}

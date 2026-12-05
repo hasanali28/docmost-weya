@@ -18,7 +18,10 @@ import {
 } from '../collaboration.util';
 import { PageRepo } from '@docmost/db/repos/page/page.repo';
 import { InjectKysely } from 'nestjs-kysely';
-import { KyselyDB } from '@docmost/db/types/kysely.types';
+import {
+  KyselyDB,
+  KyselyTransaction,
+} from '@docmost/db/types/kysely.types';
 import { executeTx } from '@docmost/db/utils';
 import { InjectQueue } from '@nestjs/bullmq';
 import { QueueJob, QueueName } from '../../integrations/queue/constants';
@@ -35,7 +38,13 @@ import {
 } from '../../integrations/queue/constants/queue.interface';
 import { Page } from '@docmost/db/types/entity.types';
 import { CollabHistoryService } from '../services/collab-history.service';
-import { HISTORY_FAST_INTERVAL, HISTORY_FAST_THRESHOLD } from '../constants';
+import {
+  HISTORY_FAST_INTERVAL,
+  HISTORY_FAST_THRESHOLD,
+  SHRINK_GUARD_MIN_CHARS,
+  SHRINK_GUARD_RATIO,
+} from '../constants';
+import { PageHistoryRepo } from '@docmost/db/repos/page/page-history.repo';
 import { TransclusionService } from '../../core/page/transclusion/transclusion.service';
 import { PageVerificationInvalidationService } from '../../core/page/verification/page-verification-invalidation.service';
 import { PageVerificationInvalidation } from '../../core/page/verification/page-verification-invalidation.types';
@@ -61,6 +70,7 @@ export class PersistenceExtension implements Extension {
     private readonly transclusionService: TransclusionService,
     private readonly pageVerificationInvalidationService: PageVerificationInvalidationService,
     private readonly environmentService: EnvironmentService,
+    private readonly pageHistoryRepo: PageHistoryRepo,
   ) {}
 
   async onLoadDocument(data: onLoadDocumentPayload) {
@@ -136,6 +146,7 @@ export class PersistenceExtension implements Extension {
         page = await this.pageRepo.findById(pageId, {
           withLock: true,
           includeContent: true,
+          includeTextContent: true,
           trx,
         });
 
@@ -153,6 +164,8 @@ export class PersistenceExtension implements Extension {
 
         // block ids, defaults and comments are saved too, but only visible changes count as an edit
         edited = !isSameDocumentContent(page.content, tiptapJson);
+
+        await this.snapshotIfLargeShrink(page, textContent, lastContext, trx);
 
         let contributorIds = undefined;
         try {
@@ -339,6 +352,45 @@ export class PersistenceExtension implements Extension {
     const userIds = [...contributorSet];
     this.contributors.delete(documentName);
     return userIds;
+  }
+
+  /**
+   * Guard against pages being silently wiped by a client. When a save drops a
+   * substantial page to a fraction of its text, store the previous version in
+   * page history first so it can be restored, and log who did it.
+   */
+  private async snapshotIfLargeShrink(
+    page: Page,
+    newTextContent: string | null,
+    lastContext: onStoreDocumentPayload['lastContext'],
+    trx: KyselyTransaction,
+  ): Promise<void> {
+    const oldLength = page.textContent?.length ?? 0;
+    const newLength = newTextContent?.length ?? 0;
+
+    if (
+      oldLength < SHRINK_GUARD_MIN_CHARS ||
+      newLength >= oldLength * SHRINK_GUARD_RATIO
+    ) {
+      return;
+    }
+
+    // Log ids only: page titles and user emails can be confidential.
+    this.logger.warn(
+      `Large content shrink on page ${page.id}: ${oldLength} -> ${newLength} ` +
+        `chars by user ${lastContext?.user?.id ?? 'unknown'}`,
+    );
+
+    // Runs inside the save transaction: if the snapshot fails, the save is
+    // rolled back too, so the previous content is never lost.
+    const lastHistory = await this.pageHistoryRepo.findPageLastHistory(
+      page.id,
+      { includeContent: true, trx },
+    );
+    if (lastHistory && isDeepStrictEqual(lastHistory.content, page.content)) {
+      return;
+    }
+    await this.pageHistoryRepo.saveHistory(page, { trx });
   }
 
   private async enqueuePageHistory(page: Page): Promise<void> {

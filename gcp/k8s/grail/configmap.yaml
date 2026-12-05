@@ -1,0 +1,25 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: docmost-config
+  namespace: grail
+data:
+  APP_URL: "https://grail.weya.live"
+  PORT: "3000"
+  JWT_TOKEN_EXPIRES_IN: "30d"
+  STORAGE_DRIVER: "s3"
+  AWS_S3_REGION: "auto"
+  AWS_S3_BUCKET: "docmost-grail-storage"
+  AWS_S3_ENDPOINT: "https://storage.googleapis.com"
+  AWS_S3_FORCE_PATH_STYLE: "false"
+  MAIL_DRIVER: "smtp"
+  MAIL_FROM_NAME: "Weya"
+  MAIL_FROM_ADDRESS: "no-reply@weya.live"
+  SMTP_HOST: "smtp-pulse.com"
+  SMTP_PORT: "587"
+  SMTP_SECURE: "false"
+  SMTP_IGNORETLS: "false"
+  DRAWIO_URL: "https://embed.diagrams.net"
+  DISABLE_TELEMETRY: "true"
+  # Kysely migrationTableSchema (e.g. public when app tables live in docmost).
+  DATABASE_SCHEMA: ""
