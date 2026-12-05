@@ -399,6 +399,12 @@ function CollabPageEditor({
         scrollMargin: 80,
         attributes: {
           "aria-label": t("Page content"),
+          // Keep browser translation and grammar extensions from rewriting
+          // the editable DOM; their mutations get synced as real edits.
+          translate: "no",
+          "data-gramm": "false",
+          "data-gramm_editor": "false",
+          "data-enable-grammarly": "false",
         },
         handleDOMEvents: {
           keydown: (_view, event) => {
